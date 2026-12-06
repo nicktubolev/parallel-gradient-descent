@@ -1,68 +1,91 @@
-"""
-Gradient Descent Optimization Algorithms
-
-This module implements basic and parallelized gradient descent. The gradient
-is supplied by the caller. For data-parallel finite-sum objectives, pass
-``partial_grad_fn`` and ``c`` (or ``n_terms``) so partial gradients can be
-aggregated across workers.
-"""
-
 from __future__ import annotations
 
 import numpy as np
 from multiprocessing import Pool, cpu_count
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-PartialGradFn = Callable[[np.ndarray, np.ndarray, Optional[np.ndarray], int], np.ndarray]
 GradFn = Callable[..., np.ndarray]
 
 
-def finite_sum_mean_squared_grad(x: np.ndarray, c: Optional[np.ndarray] = None) -> np.ndarray:
+def finite_sum_mean_squared_grad(
+    x: np.ndarray,
+    c: Optional[np.ndarray] = None,
+    indices: Optional[np.ndarray] = None,
+    n_total: Optional[int] = None,
+) -> np.ndarray:
     """
     Gradient of f(x) = (1/N) * sum_i ||x - c_i||^2 (same shape as x).
-    Requires ``c``.
     """
     if c is None:
         raise ValueError("finite_sum_mean_squared_grad requires c")
     c = np.asarray(c, dtype=float)
     n = c.shape[0]
     x = np.asarray(x, dtype=float)
-    inv_n = 1.0 / n
+    if indices is None:
+        iter_idx = range(n)
+        inv_n = 1.0 / n
+    else:
+        iter_idx = np.asarray(indices, dtype=int)
+        if len(iter_idx) == 0:
+            return np.zeros_like(x, dtype=float)
+        if n_total is None:
+            raise ValueError("n_total is required when indices is provided")
+        inv_n = 1.0 / float(n_total)
     grad = np.zeros_like(x, dtype=float)
-    for i in range(n):
+    for i in iter_idx:
         grad += inv_n * 2.0 * (x - c[i])
     return grad
 
 
-def finite_sum_mean_squared_partial_grad(
+def finite_sum_linear_least_squares_grad(
     x: np.ndarray,
-    indices: np.ndarray,
-    c: Optional[np.ndarray],
-    n_total: int,
+    c: Optional[np.ndarray] = None,
+    indices: Optional[np.ndarray] = None,
+    n_total: Optional[int] = None,
 ) -> np.ndarray:
-    """Partial gradient for terms i in ``indices`` (same objective as above)."""
-    x = np.asarray(x, dtype=float)
+    """
+       Gradient of f(x) = (1/N) * sum_i (a_i^T x - b_i)^2
+    """
     if c is None:
-        raise ValueError("finite_sum_mean_squared_partial_grad requires c")
+        raise ValueError("finite_sum_linear_least_squares_grad requires c")
     c = np.asarray(c, dtype=float)
-    if len(indices) == 0:
-        return np.zeros_like(x, dtype=float)
-    s = np.zeros_like(x, dtype=float)
-    inv_n = 1.0 / n_total
-    for i in indices:
-        s += inv_n * 2.0 * (x - c[i])
-    return s
+    if c.ndim != 2 or c.shape[1] < 2:
+        raise ValueError("c must be 2D with shape (N, d+1) including target b in last column")
+    n = c.shape[0]
+    d = c.shape[1] - 1
+    x = np.asarray(x, dtype=float)
+    if x.shape != (d,):
+        raise ValueError(f"x must have shape ({d},) for this c")
+
+    a = c[:, :d]
+    b = c[:, d]
+    if indices is None:
+        iter_idx = range(n)
+        inv_n = 1.0 / n
+    else:
+        iter_idx = np.asarray(indices, dtype=int)
+        if len(iter_idx) == 0:
+            return np.zeros_like(x, dtype=float)
+        if n_total is None:
+            raise ValueError("n_total is required when indices is provided")
+        inv_n = 1.0 / float(n_total)
+    grad = np.zeros_like(x, dtype=float)
+    for i in iter_idx:
+        r = float(np.dot(a[i], x) - b[i])
+        grad += inv_n * 2.0 * r * a[i]
+    return grad
 
 
 def _partial_grad_call(args: Tuple) -> np.ndarray:
-    """Worker for Pool; ``partial_grad_fn`` must be a picklable top-level function."""
-    x, indices, c, n_total, partial_grad_fn = args
+    x, indices, c, n_total, grad_fn = args
     idx = np.asarray(indices, dtype=int)
-    return partial_grad_fn(np.asarray(x, dtype=float), idx, c, n_total)
+    x_arr = np.asarray(x, dtype=float)
+    if grad_fn is None:
+        raise ValueError("grad_fn must be provided")
+    return grad_fn(x_arr, c, idx, n_total)
 
 
 class _AsyncPairSum:
-    """Lazy pairwise sum over asynchronous worker results."""
 
     def __init__(self, left: Any, right: Any):
         self.left = left
@@ -75,12 +98,9 @@ class _AsyncPairSum:
 
 
 def _recursive_async_sum(pool: Pool, tasks: List[Tuple]) -> Any:
-    """
-    Submit tasks recursively and combine results as a reduction tree.
-    """
     if not tasks:
         raise ValueError("tasks must not be empty")
-    if len(tasks) == 1:
+    if len(tasks) == 1:  # обрано мінімальний поріг, щоб перевірити еталонну реалізацію рекурсії
         return pool.apply_async(_partial_grad_call, (tasks[0],))
     mid = len(tasks) // 2
     left = _recursive_async_sum(pool, tasks[:mid])
@@ -152,25 +172,16 @@ class DataParallelGradientDescent:
         x0: np.ndarray,
         *,
         grad_fn: Optional[GradFn] = None,
-        partial_grad_fn: Optional[PartialGradFn] = None,
         c: Optional[np.ndarray] = None,
         n_terms: Optional[int] = None,
         parallel_impl: Optional[str] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
-        """
-        If ``partial_grad_fn`` is set and ``c`` or ``n_terms`` defines the sum
-        size, gradients are computed in parallel over index chunks (data
-        parallelism). ``parallel_impl='map'`` uses ``Pool.map``; ``'recursive'``
-        submits jobs recursively and reduces partial sums as a binary tree.
-        Otherwise ``grad_fn`` must be provided and the step is sequential
-        (no worker pool).
-        """
         x = np.array(x0, dtype=float, copy=True)
         impl = self.parallel_impl if parallel_impl is None else parallel_impl
         if impl not in {"map", "recursive"}:
             raise ValueError("parallel_impl must be 'map' or 'recursive'")
 
-        use_parallel = partial_grad_fn is not None and (c is not None or n_terms is not None)
+        use_parallel = grad_fn is not None and (c is not None or n_terms is not None)
         if use_parallel:
             if c is not None:
                 c_arr = np.asarray(c, dtype=float)
@@ -180,7 +191,7 @@ class DataParallelGradientDescent:
             else:
                 c_arr = None
                 if n_terms is None:
-                    raise ValueError("partial_grad_fn requires c or n_terms")
+                    raise ValueError("parallel mode requires c or n_terms")
                 n = int(n_terms)
             if n < 1:
                 raise ValueError("n_terms must be at least 1")
@@ -195,7 +206,8 @@ class DataParallelGradientDescent:
             with Pool(processes=len(chunks)) as pool:
                 for iteration in range(self.max_iterations):
                     tasks = [
-                        (x, ch.tolist(), c_arr, n, partial_grad_fn) for ch in chunks
+                        (x, ch.tolist(), c_arr, n, grad_fn)
+                        for ch in chunks
                     ]
                     if impl == "map":
                         parts = pool.map(_partial_grad_call, tasks)
@@ -211,7 +223,8 @@ class DataParallelGradientDescent:
                 else:
                     iterations = self.max_iterations
                     tasks = [
-                        (x, ch.tolist(), c_arr, n, partial_grad_fn) for ch in chunks
+                        (x, ch.tolist(), c_arr, n, grad_fn)
+                        for ch in chunks
                     ]
                     if impl == "map":
                         parts = pool.map(_partial_grad_call, tasks)
@@ -233,8 +246,7 @@ class DataParallelGradientDescent:
 
         if grad_fn is None:
             raise ValueError(
-                "Provide partial_grad_fn with c or n_terms for parallel mode, "
-                "or grad_fn for sequential steps."
+                "Provide grad_fn for both sequential and parallel steps."
             )
 
         converged = False
